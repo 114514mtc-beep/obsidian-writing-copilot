@@ -1,0 +1,11 @@
+{
+  "name": "obsidian-writing-copilot-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local 127.0.0.1 bridge server for Obsidian Multi-Agent Writing Copilot (Antigravity + DSH + Codex)",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test.mjs"
+  }
+}

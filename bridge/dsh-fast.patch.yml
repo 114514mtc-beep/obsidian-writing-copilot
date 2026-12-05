@@ -1,0 +1,7 @@
+# Fast autocomplete overlay for DeepSeek Harness (L1 Tab Ghost Text)
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-account
+    model: deepseek-flash
+    reasoningEffort: low

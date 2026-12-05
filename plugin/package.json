@@ -1,0 +1,21 @@
+{
+  "name": "obsidian-writing-copilot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-agent writing copilot for Obsidian (Antigravity + DSH + Codex)",
+  "main": "main.js",
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node test.mjs"
+  },
+  "devDependencies": {
+    "@codemirror/state": "^6.4.1",
+    "@codemirror/view": "^6.28.0",
+    "@types/node": "^22.0.0",
+    "builtin-modules": "^4.0.0",
+    "esbuild": "^0.24.0",
+    "obsidian": "latest",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "agyExe": "C:\\Path\\To\\Antigravity\\bin\\agy.exe",
+  "dshExe": "C:\\Path\\To\\DeepSeek Harness\\DeepSeek Harness.exe",
+  "dshAppAsar": "C:\\Path\\To\\DeepSeek Harness\\resources\\app.asar",
+  "dshCliJs": "C:\\Path\\To\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js",
+  "codexJs": "C:\\Users\\YOUR_USER\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js"
+}

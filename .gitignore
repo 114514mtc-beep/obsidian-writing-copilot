@@ -1,0 +1,22 @@
+# Dependencies & build artifacts
+node_modules/
+plugin/main.js
+plugin/data.json
+
+# Local machine runtime config, token, pid, logs & sandbox
+bridge/config.local.json
+bridge/.bridge-token
+bridge/.bridge.pid.json
+bridge/logs/
+bridge/.sandbox-cwd/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

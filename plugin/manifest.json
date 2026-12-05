@@ -1,0 +1,9 @@
+{
+  "id": "obsidian-writing-copilot",
+  "name": "Multi-Agent Writing Copilot",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "IDE-style Tab ghost-text paragraph completion, inline Diff rewrite, and multi-agent review powered by Antigravity, DSH (DeepSeek), and Codex.",
+  "author": "114514mtc-beep",
+  "isDesktopOnly": true
+}
