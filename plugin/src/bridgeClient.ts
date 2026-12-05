@@ -60,6 +60,15 @@ function constantTimeHexEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
+async function parseJsonSafe<T>(res: Response, contextLabel: string): Promise<T> {
+  const rawText = await res.text();
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`${contextLabel} returned non-JSON response (${res.status})`);
+  }
+}
+
 interface ChallengeResponse {
   ok: boolean;
   service?: string;
@@ -89,16 +98,11 @@ export class BridgeClient {
     this.token = token.trim();
   }
 
-  private async postAuthenticated<T>(
-    urlPath: string,
-    payload: unknown,
-    signal?: AbortSignal
-  ): Promise<{ status: number; data: T }> {
+  private async performChallenge(signal?: AbortSignal): Promise<string> {
     if (!this.token) {
       throw new Error("未配置本地网关令牌 (bridgeToken)，请先在设置或安装脚本中同步");
     }
 
-    // 1. Mutual challenge-response BEFORE sending any manuscript text or credentials
     const clientNonce = randomHex(16);
     const chRes = await fetch(
       `${this.baseUrl}/v1/challenge?clientNonce=${encodeURIComponent(clientNonce)}`,
@@ -111,7 +115,7 @@ export class BridgeClient {
     if (!chRes.ok) {
       throw new Error(`Bridge challenge failed (${chRes.status})`);
     }
-    const chData = (await chRes.json()) as ChallengeResponse;
+    const chData = await parseJsonSafe<ChallengeResponse>(chRes, "Bridge challenge");
     if (
       !chData.ok ||
       chData.service !== EXPECTED_SERVICE_ID ||
@@ -133,27 +137,40 @@ export class BridgeClient {
       );
     }
 
-    // 2. Sign body hash with single-use serverNonce (raw token never crosses wire)
+    return chData.serverNonce;
+  }
+
+  private async postAuthenticated<T>(
+    urlPath: string,
+    payload: unknown,
+    signal?: AbortSignal
+  ): Promise<{ status: number; data: T }> {
+    const serverNonce = await this.performChallenge(signal);
     const bodyText = JSON.stringify(payload);
     const bodyHash = await sha256Hex(bodyText);
     const clientSig = await hmacSha256Hex(
       this.token,
-      `cli:${chData.serverNonce}:POST:${urlPath}:${bodyHash}`
+      `cli:${serverNonce}:POST:${urlPath}:${bodyHash}`
     );
 
     const res = await fetch(`${this.baseUrl}${urlPath}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "X-OWC-Challenge": chData.serverNonce,
+        "X-OWC-Challenge": serverNonce,
         "X-OWC-Signature": clientSig,
       },
       body: bodyText,
       redirect: "error",
       signal,
     });
-    const data = (await res.json()) as T;
+    const data = await parseJsonSafe<T>(res, `Bridge ${urlPath}`);
     return { status: res.status, data };
+  }
+
+  async verifyAuth(signal?: AbortSignal): Promise<boolean> {
+    await this.performChallenge(signal);
+    return true;
   }
 
   async health(signal?: AbortSignal): Promise<HealthResponse> {
@@ -165,7 +182,7 @@ export class BridgeClient {
     if (!res.ok) {
       throw new Error(`Health check failed (${res.status})`);
     }
-    const data = (await res.json()) as HealthResponse;
+    const data = await parseJsonSafe<HealthResponse>(res, "Bridge /v1/health");
     if (!data.ok || data.service !== EXPECTED_SERVICE_ID) {
       throw new Error(
         `Unexpected service on ${this.baseUrl} (expected ${EXPECTED_SERVICE_ID})`

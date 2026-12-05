@@ -1,7 +1,11 @@
 import { EditorView } from "@codemirror/view";
-import { Editor, MarkdownView, Menu, Notice, Plugin } from "obsidian";
+import { Editor, MarkdownView, Menu, Notice, Plugin, parseYaml } from "obsidian";
 import { BridgeClient } from "./bridgeClient";
 import { createCompletionExtension } from "./completionController";
+import {
+  isAiDisabledForFile,
+  isAiDisabledFromRawText,
+} from "./contextCollector";
 import {
   createGhostKeymap,
   ghostDecorationExtension,
@@ -117,6 +121,17 @@ export default class WritingCopilotPlugin extends Plugin {
     this.addSettingTab(new WritingCopilotSettingTab(this.app, this));
   }
 
+  private checkAiAllowed(editor: Editor, view: MarkdownView): boolean {
+    if (
+      isAiDisabledFromRawText(editor.getValue(), parseYaml) ||
+      isAiDisabledForFile(this.app, view.file)
+    ) {
+      new Notice("当前笔记已设置 ai: off，已禁止发送内容至 AI。");
+      return false;
+    }
+    return true;
+  }
+
   private runTriggerCompletion(view: MarkdownView): void {
     // @ts-expect-error Obsidian exposes CodeMirror 6 EditorView on editor.cm
     const cmView = view.editor?.cm as EditorView | undefined;
@@ -126,6 +141,11 @@ export default class WritingCopilotPlugin extends Plugin {
   }
 
   private runRewriteSelection(editor: Editor, view: MarkdownView): void {
+    if (!this.checkAiAllowed(editor, view)) return;
+    if (editor.listSelections().length > 1) {
+      new Notice("暂不支持多光标同时改写，请仅保留单个选区。");
+      return;
+    }
     const selection = editor.getSelection();
     if (!selection || !selection.trim()) {
       new Notice("请先选中一段要改写的文字。");
@@ -145,6 +165,7 @@ export default class WritingCopilotPlugin extends Plugin {
   }
 
   private runMultiAgentReview(editor: Editor, view: MarkdownView): void {
+    if (!this.checkAiAllowed(editor, view)) return;
     const selection = editor.getSelection();
     const hasSelection = Boolean(selection && selection.trim());
     const raw = hasSelection ? selection : editor.getValue();
@@ -190,24 +211,29 @@ export default class WritingCopilotPlugin extends Plugin {
   private openQuickActionMenu(evt: MouseEvent): void {
     const menu = new Menu();
     const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const ensureEditingView = (): MarkdownView | null => {
+      if (!activeView) {
+        new Notice("请先打开一篇 Markdown 笔记。");
+        return null;
+      }
+      if (activeView.getMode() !== "source") {
+        new Notice("请先切换到编辑/实时预览模式再使用续写或改写。");
+        return null;
+      }
+      return activeView;
+    };
 
     menu.addItem((item) =>
       item.setTitle("✨ 触发段落续写 (Alt+\\)").onClick(() => {
-        if (!activeView) {
-          new Notice("请先打开一篇 Markdown 笔记再触发续写。");
-          return;
-        }
-        this.runTriggerCompletion(activeView);
+        const v = ensureEditingView();
+        if (v) this.runTriggerCompletion(v);
       })
     );
 
     menu.addItem((item) =>
       item.setTitle("✏️ 改写选中文本 (L2 Diff)").onClick(() => {
-        if (!activeView) {
-          new Notice("请先打开一篇 Markdown 笔记并选中文本。");
-          return;
-        }
-        this.runRewriteSelection(activeView.editor, activeView);
+        const v = ensureEditingView();
+        if (v) this.runRewriteSelection(v.editor, v);
       })
     );
 

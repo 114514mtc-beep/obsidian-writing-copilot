@@ -1,5 +1,9 @@
-import { App, Editor, MarkdownView, Modal, Notice } from "obsidian";
-import { buildContextForDoc } from "./contextCollector";
+import { App, Editor, MarkdownView, Modal, Notice, parseYaml } from "obsidian";
+import {
+  buildContextForDoc,
+  isAiDisabledForFile,
+  isAiDisabledFromRawText,
+} from "./contextCollector";
 import { computeDiff } from "./diff";
 import type WritingCopilotPlugin from "./main";
 import { EngineId } from "./types";
@@ -80,7 +84,7 @@ export class RewriteModal extends Modal {
       this.instruction = inputEl.value;
     });
     inputEl.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         void this.runRewrite();
       }
@@ -174,18 +178,29 @@ export class RewriteModal extends Modal {
       return;
     }
 
+    const fullText = this.editor.getValue();
+    if (
+      isAiDisabledFromRawText(fullText, parseYaml) ||
+      isAiDisabledForFile(this.app, this.mdView.file)
+    ) {
+      const msg = "当前笔记已设置 ai: off，已取消改写请求。";
+      this.statusEl.setText(msg);
+      new Notice(msg);
+      return;
+    }
+
     const mySeq = ++this.runSeq;
     const ctrl = new AbortController();
     this.abortController?.abort();
     this.abortController = ctrl;
 
     this.rewritten = "";
+    this.renderPreview();
     this.applyBtn.disabled = true;
     this.insertBelowBtn.disabled = true;
     this.statusEl.setText(`正在调用 ${this.selectedEngine.toUpperCase()} 改写中...`);
 
     try {
-      const fullText = this.editor.getValue();
       const ctx = await buildContextForDoc(
         this.app,
         this.mdView.file,
@@ -195,6 +210,15 @@ export class RewriteModal extends Modal {
       );
 
       if (this.closed || mySeq !== this.runSeq || ctrl.signal.aborted) return;
+
+      const latestText = this.editor.getValue();
+      if (
+        isAiDisabledFromRawText(latestText, parseYaml) ||
+        isAiDisabledForFile(this.app, this.mdView.file)
+      ) {
+        this.statusEl.setText("当前笔记已设置 ai: off，已取消发送。");
+        return;
+      }
 
       const suffix = fullText.slice(this.toOffset, this.toOffset + 400);
       const res = await this.plugin.bridge.rewrite(

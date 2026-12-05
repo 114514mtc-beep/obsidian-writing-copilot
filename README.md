@@ -91,9 +91,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\install-to-vault.ps1 -VaultPa
 ## 隐私与安全边界
 
 - **真实数据流向说明**：本地网关（`127.0.0.1`）仅负责在 Obsidian 与本机 CLI 之间转发请求；**实际生成时，本机 CLI 会把当前光标上下文、引用的 `[[双链笔记]]` 及 `.writing/` 摘要发送至你已授权的上游模型服务（Google Antigravity / DeepSeek / OpenAI）**。关闭“自动停顿触发续写”后，后台预取与自动请求都会完全停止，仅在手动按键或打开 L2/L3 弹窗时发送。
-- **进程参数说明**：Antigravity CLI（`agy`）在各运行平台上均通过进程命令行参数接收提示词（会出现在本机进程命令行视图中，已限制单次上限为 20,000 字符）；DSH 与 Codex 均通过标准输入（stdin）传参。
+- **进程参数说明**：Antigravity CLI（`agy`）在各运行平台上均通过进程命令行参数接收提示词（会出现在本机进程命令行视图中，已限制单次上限为 24,000 字符）；DSH 与 Codex 均通过标准输入（stdin）传参。
 - **本地访问控制**：网关严格绑定 `127.0.0.1`，校验 `Host` 与 Obsidian `Origin`（拦截外部与其它本地网页的跨源请求）；所有 `POST` 生成与管理接口均采用基于 `bridge/.bridge-token` 的 **HMAC-SHA256 双向挑战应答鉴权**（先验证服务端签名再发送正文，原始令牌永不通过网络明文传输），Obsidian 客户端同时禁止一切 HTTP 重定向（`redirect: "error"`）。
-- **`ai: off` 屏蔽范围**：在任意笔记的 YAML Frontmatter 中加入 `ai: off`（或 `ai: false`），将立即拦截 L1 自动续写、后台预取、`Alt + \` 手动补全，并阻止该笔记或 `.writing/` 配置文件被作为双链/规范上下文注入其他文档；L2/L3 弹窗仅在你主动选中或打开命令时作用于显式目标文本。
+- **`ai: off` 屏蔽范围**：在任意笔记的 YAML Frontmatter 中加入 `ai: off`（或 `ai: false`），将立即拦截该笔记的 L1 自动/手动续写、后台预取、L2 选区改写与 L3 多智能体审校，并阻止该笔记或 `.writing/` 配置文件被作为双链/规范上下文注入其他文档。
 - **元数据审计日志**：每次调用仅记录时间戳、接口、引擎名、字符数、耗时与允许列表内的状态码（不记录正文内容与原始错误诊断信息），写入本地 `bridge/logs/audit.jsonl`（已加入 `.gitignore`）。
 
 ## 开发与测试

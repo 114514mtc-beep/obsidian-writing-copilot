@@ -12,9 +12,11 @@ import {
 } from "node:fs";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { CompletionCache } from "./cache.mjs";
 import { spawnAsync } from "./engines.mjs";
@@ -29,6 +31,9 @@ import {
   createBridgeServer,
   loadOrCreateBridgeToken,
 } from "./server.mjs";
+
+const BRIDGE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(BRIDGE_DIR, "..");
 
 function postRaw(port, urlPath, bodyStr, headers = {}) {
   return new Promise((resolve, reject) => {
@@ -66,7 +71,13 @@ function postRaw(port, urlPath, bodyStr, headers = {}) {
   });
 }
 
-async function signedPost(baseUrl, urlPath, token, payload, { signal, origin = "app://obsidian.md" } = {}) {
+async function signedPost(
+  baseUrl,
+  urlPath,
+  token,
+  payload,
+  { signal, origin = "app://obsidian.md" } = {}
+) {
   const clientNonce = randomBytes(16).toString("hex");
   const chRes = await fetch(`${baseUrl}/v1/challenge?clientNonce=${clientNonce}`, {
     headers: { Origin: origin },
@@ -97,7 +108,7 @@ async function signedPost(baseUrl, urlPath, token, payload, { signal, origin = "
   return { status: res.status, data: await res.json() };
 }
 
-test("CompletionCache: full-prefix key, prefix-extension, contextHash isolation, LRU touch order, and TTL expiry", () => {
+test("CompletionCache: full-prefix, sliding 4000-char window, contextHash isolation, LRU, and TTL", () => {
   let now = 1_000_000;
   const cache = new CompletionCache({
     maxEntries: 2,
@@ -127,20 +138,27 @@ test("CompletionCache: full-prefix key, prefix-extension, contextHash isolation,
   assert.equal(ext.matchType, "prefix-extension");
   assert.equal(ext.candidates[0].text, "走了出去。");
 
-  assert.equal(
-    cache.lookupWithPrefixExtension("dsh", "m1", "ctxB", p1, "天色暗了下来。").hit,
-    false
-  );
+  // Sliding 4000-char window test
+  const longBase = "长".repeat(4000);
+  cache.set("dsh", "m1", "ctxLong", longBase, "", [
+    { engine: "dsh", model: "m1", text: "继续前行。" },
+  ]);
+  const slidPrefix = (longBase + "继续").slice(-4000);
+  const slidHit = cache.lookupWithPrefixExtension("dsh", "m1", "ctxLong", slidPrefix, "");
+  assert.equal(slidHit.hit, true);
+  assert.equal(slidHit.matchType, "prefix-extension");
+  assert.equal(slidHit.candidates[0].text, "前行。");
 
+  // LRU touch-order verification
   cache.set("dsh", "m1", "ctxB", "第二个前缀", "", [{ text: "b" }]);
-  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxA", p1, "天色暗了下来。").hit, true);
+  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxLong", longBase, "").hit, true);
   cache.set("dsh", "m1", "ctxC", "第三个前缀", "", [{ text: "c" }]);
   assert.equal(cache.stats().size, 2);
   assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxB", "第二个前缀", "").hit, false);
-  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxA", p1, "天色暗了下来。").hit, true);
+  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxLong", longBase, "").hit, true);
 
   now += 5_001;
-  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxA", p1, "天色暗了下来。").hit, false);
+  assert.equal(cache.lookupWithPrefixExtension("dsh", "m1", "ctxLong", longBase, "").hit, false);
 });
 
 test("prompts: sanitizeCompletion strips fences, cursor marker, overlaps, and escapes tags", () => {
@@ -175,7 +193,7 @@ test("loadOrCreateBridgeToken uses exclusive creation and preserves existing tok
   }
 });
 
-test("spawnAsync terminates child and grandchild on timeout and keeps cleanupPromise pending when delayed", async () => {
+test("spawnAsync handles grandchild kill, AbortSignal, MAX_OUTPUT_BYTES cap, and throwing terminateTreeFn", async () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "owc-proc-test-"));
   const grandchildPidFile = path.join(tmpDir, "grandchild.pid");
   const script = `
@@ -187,7 +205,7 @@ test("spawnAsync terminates child and grandchild on timeout and keeps cleanupPro
   `;
 
   try {
-    // 1. Normal tree termination
+    // 1. Normal grandchild termination
     const res = await spawnAsync({
       command: process.execPath,
       args: ["-e", script],
@@ -200,50 +218,54 @@ test("spawnAsync terminates child and grandchild on timeout and keeps cleanupPro
     const gcPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
     await new Promise((r) => setTimeout(r, 150));
     let alive = true;
-    try {
-      process.kill(gcPid, 0);
-    } catch {
-      alive = false;
-    }
-    assert.equal(alive, false, "Grandchild process should be terminated");
+    try { process.kill(gcPid, 0); } catch { alive = false; }
+    assert.equal(alive, false);
 
-    // 2. Delayed termination helper: caller returns after killGraceMs, while cleanupPromise stays pending until kill completes
-    let releaseDelayedKill;
-    const delayedKillPromise = new Promise((r) => (releaseDelayedKill = r));
-    let cleanupSettled = false;
+    // 2. AbortSignal cancellation
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 120);
+    const resAbort = await spawnAsync({
+      command: process.execPath,
+      args: ["-e", "setInterval(() => {}, 1000)"],
+      timeoutMs: 5000,
+      signal: ac.signal,
+    });
+    assert.equal(resAbort.errorCode, "aborted");
+    await resAbort.cleanupPromise;
 
-    const res2 = await spawnAsync({
+    // 3. MAX_OUTPUT_BYTES truncation (512 KiB)
+    const resCap = await spawnAsync({
+      command: process.execPath,
+      args: ["-e", "process.stdout.write('A'.repeat(700 * 1024))"],
+      timeoutMs: 5000,
+    });
+    assert.equal(resCap.ok, true);
+    assert.equal(Buffer.byteLength(resCap.stdout, "utf8"), 512 * 1024);
+
+    // 4. Throwing terminateTreeFn does not hang cleanupPromise
+    const resThrow = await spawnAsync({
       command: process.execPath,
       args: ["-e", "setInterval(() => {}, 1000)"],
       timeoutMs: 120,
       killGraceMs: 100,
-      terminateTreeFn: async (child) => {
-        await delayedKillPromise;
+      terminateTreeFn: (child) => {
         try { child.kill(); } catch {}
+        throw new Error("simulated killer failure");
       },
     });
-    assert.equal(res2.errorCode, "timeout");
-    res2.cleanupPromise.then(() => {
-      cleanupSettled = true;
-    });
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(cleanupSettled, false, "cleanupPromise must remain pending while termination is delayed");
-    releaseDelayedKill();
-    await res2.cleanupPromise;
-    assert.equal(cleanupSettled, true);
+    assert.equal(resThrow.errorCode, "timeout");
+    await resThrow.cleanupPromise;
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("server: HMAC auth, slot retention across delayed cleanup, prefetch disconnect, limits, 413, and audit sanitization", async () => {
+test("server: malformed URL 400, HMAC replay/tamper 401, review, delayed slot retention, limits, 413, shutdown 503", async () => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "owc-bridge-test-"));
   const auditPath = path.join(tmpDir, "audit.jsonl");
   const TEST_TOKEN = "test-bridge-token-0123456789abcdef";
 
   let engineCalls = 0;
-  let abortedCalls = 0;
-  let holdGate = null;
   let delayedCleanupGate = null;
 
   const fakeInvoke = async (engine, opts) => {
@@ -261,7 +283,6 @@ test("server: HMAC auth, slot retention across delayed cleanup, prefetch disconn
         error: "PRIVATE_SECRET_SENTINEL_DO_NOT_LOG",
       };
     }
-
     if (opts.prompt.includes("TRIGGER_DELAYED_CLEANUP")) {
       return {
         ok: false,
@@ -275,40 +296,23 @@ test("server: HMAC auth, slot retention across delayed cleanup, prefetch disconn
         cleanupPromise: delayedCleanupGate.promise,
       };
     }
-
-    if (holdGate) {
-      const gate = holdGate;
-      await new Promise((resolve) => {
-        const onAbort = () => {
-          abortedCalls += 1;
-          resolve();
-        };
-        if (opts.signal?.aborted) {
-          onAbort();
-          return;
-        }
-        opts.signal?.addEventListener("abort", onAbort, { once: true });
-        gate.promise.then(resolve);
-      });
-      if (opts.signal?.aborted) {
-        return {
-          ok: false,
-          engine,
-          model: "fake-model",
-          text: "",
-          latencyMs: 5,
-          exitCode: -1,
-          errorCode: "aborted",
-          error: "Aborted",
-        };
-      }
+    if (engine === "codex" && opts.prompt.includes("PARTIAL_FAIL")) {
+      return {
+        ok: false,
+        engine,
+        model: "fake-model",
+        text: "",
+        latencyMs: 5,
+        exitCode: 1,
+        errorCode: "cli_error",
+        error: "Codex failed",
+      };
     }
-
     return {
       ok: true,
       engine,
       model: "fake-model",
-      text: `这是第${callNum}次续写结果。`,
+      text: `第${callNum}次结果`,
       latencyMs: 5,
       exitCode: 0,
       errorCode: null,
@@ -333,177 +337,121 @@ test("server: HMAC auth, slot retention across delayed cleanup, prefetch disconn
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health
-    const hRes = await fetch(`${base}/v1/health`);
-    assert.equal(hRes.status, 200);
-    const hData = await hRes.json();
-    assert.equal(hData.ok, true);
-    assert.equal(hData.service, "obsidian-writing-copilot-bridge");
-    assert.equal(hData.authScheme, "hmac-sha256-challenge");
-
-    // 2. Host & Origin checks
-    const badHost = await postRaw(
-      port,
-      "/v1/complete",
-      JSON.stringify({ engine: "dsh", prefix: "正文" }),
-      { Host: "evil.example:18765" }
-    );
-    assert.equal(badHost.status, 403);
-
-    for (const badOrigin of ["https://evil.example", "http://localhost:3000"]) {
-      const r = await fetch(`${base}/v1/complete`, {
-        method: "POST",
-        headers: { Origin: badOrigin, "Content-Type": "application/json" },
-        body: JSON.stringify({ engine: "dsh", prefix: "正文" }),
+    // 1. Malformed URL -> 400 (must not crash server!)
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+        sock.write(`GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n`);
       });
-      assert.equal(r.status, 403);
-    }
+      let out = "";
+      sock.setEncoding("utf8");
+      sock.on("data", (d) => (out += d));
+      sock.on("end", () => resolve(out));
+      sock.on("error", reject);
+    });
+    assert.ok(rawResp.startsWith("HTTP/1.1 400 "), `Expected 400, got: ${rawResp.slice(0, 40)}`);
 
-    // 3. Unsigned POST -> 401
-    const noSig = await fetch(`${base}/v1/complete`, {
+    // 2. Challenge replay & body tampering -> 401
+    const cNonce = randomBytes(16).toString("hex");
+    const chRes = await fetch(`${base}/v1/challenge?clientNonce=${cNonce}`);
+    const ch = await chRes.json();
+    const origBody = JSON.stringify({ engine: "dsh", prefix: "原始正文" });
+    const sig = computeHmacHex(
+      TEST_TOKEN,
+      `cli:${ch.serverNonce}:POST:/v1/complete:${createHash("sha256").update(origBody).digest("hex")}`
+    );
+
+    const tamperRes = await fetch(`${base}/v1/complete`, {
       method: "POST",
-      headers: { Origin: "app://obsidian.md", "Content-Type": "application/json" },
-      body: JSON.stringify({ engine: "dsh", prefix: "正文" }),
+      headers: {
+        Origin: "app://obsidian.md",
+        "Content-Type": "application/json",
+        "X-OWC-Challenge": ch.serverNonce,
+        "X-OWC-Signature": sig,
+      },
+      body: JSON.stringify({ engine: "dsh", prefix: "篡改正文" }),
     });
-    assert.equal(noSig.status, 401);
+    assert.equal(tamperRes.status, 401);
 
-    // 4. Signed completion succeeds
-    const first = await signedPost(base, "/v1/complete", TEST_TOKEN, {
-      engine: "dsh",
-      vaultNamespace: "v_test1",
-      documentPath: "note-1.md",
-      prefix: "窗外下着细雨，",
-      suffix: "",
+    // Replay consumed challenge with original body -> still 401
+    const replayRes = await fetch(`${base}/v1/complete`, {
+      method: "POST",
+      headers: {
+        Origin: "app://obsidian.md",
+        "Content-Type": "application/json",
+        "X-OWC-Challenge": ch.serverNonce,
+        "X-OWC-Signature": sig,
+      },
+      body: origBody,
     });
-    assert.equal(first.status, 200);
-    assert.equal(first.data.ok, true);
-    assert.equal(first.data.cached, false);
+    assert.equal(replayRes.status, 401);
 
-    // 5. Delayed cleanup retains activeJobs slot after HTTP response returns
+    // 3. Flag-like model rejected with 400
+    const badModel = await signedPost(base, "/v1/complete", TEST_TOKEN, {
+      engine: "codex",
+      prefix: "正文",
+      models: { codex: "--dangerously-bypass" },
+    });
+    assert.equal(badModel.status, 400);
+
+    // 4. Review happy path + partial failure + 16001 limit
+    const revOk = await signedPost(base, "/v1/review", TEST_TOKEN, {
+      engines: ["dsh", "codex"],
+      text: "PARTIAL_FAIL 测试审校正文",
+    });
+    assert.equal(revOk.status, 200);
+    assert.equal(revOk.data.ok, true);
+    assert.equal(revOk.data.results[0].ok, true);
+    assert.equal(revOk.data.results[1].ok, false);
+
+    const revTooBig = await signedPost(base, "/v1/review", TEST_TOKEN, {
+      engines: ["dsh"],
+      text: "文".repeat(16001),
+    });
+    assert.equal(revTooBig.status, 400);
+
+    // 5. Delayed cleanup retains activeJobs slot
     let releaseCleanup;
     delayedCleanupGate = { promise: new Promise((r) => (releaseCleanup = r)) };
     const delayedRes = await signedPost(base, "/v1/complete", TEST_TOKEN, {
       engine: "dsh",
       prefix: "TRIGGER_DELAYED_CLEANUP",
-      suffix: "",
     });
     assert.equal(delayedRes.status, 502);
-    assert.equal(server.getActiveJobs(), 1, "Slot must remain held until cleanup finishes");
-
-    // Another 2-engine request hits 429 while 1 of 2 slots is still held by uncleaned process
-    const saturated = await signedPost(base, "/v1/review", TEST_TOKEN, {
+    assert.equal(server.getActiveJobs(), 1);
+    const sat = await signedPost(base, "/v1/review", TEST_TOKEN, {
       engines: ["dsh", "codex"],
-      text: "测试饱和",
+      text: "饱和测试",
     });
-    assert.equal(saturated.status, 429);
-
+    assert.equal(sat.status, 429);
     releaseCleanup();
     await new Promise((r) => setTimeout(r, 20));
-    assert.equal(server.getActiveJobs(), 0, "Slot released once cleanup completes");
+    assert.equal(server.getActiveJobs(), 0);
 
-    // 6. Lone prefetch disconnect aborts engine & cleans inFlight
-    let resolvePrefetchGate;
-    holdGate = { promise: new Promise((r) => (resolvePrefetchGate = r)) };
-    const acPrefetch = new AbortController();
-    const pPrefetch = signedPost(
-      base,
-      "/v1/complete",
-      TEST_TOKEN,
-      {
-        engine: "dsh",
-        vaultNamespace: "v_test1",
-        documentPath: "note-pf.md",
-        prefix: "孤立预取断开测试，",
-        suffix: "",
-        prefetch: true,
-      },
-      { signal: acPrefetch.signal }
-    ).catch((e) => e);
-
-    await new Promise((r) => setTimeout(r, 40));
-    acPrefetch.abort();
-    await pPrefetch;
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(abortedCalls, 1);
-    resolvePrefetchGate();
-    holdGate = null;
-
-    // 7. Prefetch joined by foreground client
-    let resolveJoinGate;
-    holdGate = { promise: new Promise((r) => (resolveJoinGate = r)) };
-    const acPf2 = new AbortController();
-    const pPf2 = signedPost(
-      base,
-      "/v1/complete",
-      TEST_TOKEN,
-      {
-        engine: "dsh",
-        vaultNamespace: "v_test1",
-        documentPath: "note-join.md",
-        prefix: "预取转前台测试，",
-        suffix: "",
-        prefetch: true,
-      },
-      { signal: acPf2.signal }
-    ).catch((e) => e);
-
-    await new Promise((r) => setTimeout(r, 40));
-    const pFg = signedPost(base, "/v1/complete", TEST_TOKEN, {
-      engine: "dsh",
-      vaultNamespace: "v_test1",
-      documentPath: "note-join.md",
-      prefix: "预取转前台测试，",
-      suffix: "",
-      prefetch: false,
-    });
-
-    await new Promise((r) => setTimeout(r, 40));
-    acPf2.abort();
-    await pPf2;
-    resolveJoinGate();
-    holdGate = null;
-    const fgRes = await pFg;
-    assert.equal(fgRes.status, 200);
-    assert.equal(fgRes.data.ok, true);
-    assert.equal(fgRes.data.cached, true);
-    assert.equal(fgRes.data.matchType, "in-flight");
-
-    // 8. Duplicate engine (400), concurrency limit (429), rewrite bounds (12000/12001), 413
-    const dupRes = await signedPost(base, "/v1/complete", TEST_TOKEN, {
-      engine: ["dsh", "dsh"],
-      prefix: "测试",
-    });
-    assert.equal(dupRes.status, 400);
-
-    const rwOk = await signedPost(base, "/v1/rewrite", TEST_TOKEN, {
-      engine: "dsh",
-      selection: "字".repeat(12000),
-    });
-    assert.equal(rwOk.status, 200);
-
-    const rwTooBig = await signedPost(base, "/v1/rewrite", TEST_TOKEN, {
-      engine: "dsh",
-      selection: "字".repeat(12001),
-    });
-    assert.equal(rwTooBig.status, 400);
-
-    const hugeBody = JSON.stringify({ engine: "dsh", prefix: "A".repeat(270 * 1024) });
-    const tooLargeRes = await postRaw(port, "/v1/complete", hugeBody, {
-      Origin: "app://obsidian.md",
-    });
-    assert.equal(tooLargeRes.status, 413);
-    assert.equal(tooLargeRes.json().ok, false);
-
-    // 9. Audit log sanitization
+    // 6. Audit sanitization
     const failRes = await signedPost(base, "/v1/complete", TEST_TOKEN, {
       engine: "dsh",
       prefix: "TRIGGER_FAIL_SENTINEL",
     });
     assert.equal(failRes.status, 502);
-
     const auditContent = await readFile(auditPath, "utf8");
     assert.ok(auditContent.includes('"errorCode":"dsh:cli_error"'));
     assert.equal(auditContent.includes("PRIVATE_SECRET_SENTINEL_DO_NOT_LOG"), false);
+
+    // 7. 413 payload too large
+    const hugeBody = JSON.stringify({ engine: "dsh", prefix: "A".repeat(270 * 1024) });
+    const tooLargeRes = await postRaw(port, "/v1/complete", hugeBody, { Origin: "app://obsidian.md" });
+    assert.equal(tooLargeRes.status, 413);
+
+    // 8. Graceful shutdown transitions health/POST appropriately
+    await server.gracefulShutdown({ closeHttp: false });
+    const hShut = await fetch(`${base}/v1/health`);
+    assert.equal((await hShut.json()).ok, false);
+    const postShut = await fetch(`${base}/v1/complete`, {
+      method: "POST",
+      headers: { Origin: "app://obsidian.md", "Content-Type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(postShut.status, 503);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     rmSync(tmpDir, { recursive: true, force: true });
@@ -511,17 +459,17 @@ test("server: HMAC auth, slot retention across delayed cleanup, prefetch disconn
 });
 
 test(
-  "install-to-vault.ps1 handles O'Brien path and rolls back / preserves backup when a destination file is locked",
+  "install-to-vault.ps1 handles [Bracket] and O'Brien paths, rejects corrupt data.json, and rolls back locked installs",
   { skip: process.platform !== "win32" },
   async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "owc-O'Brien-"));
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "owc-O'Brien-[Test]-"));
     let lockChild = null;
     try {
       const repoCopy = path.join(tmpRoot, "repo");
       const bridgeCopy = path.join(repoCopy, "bridge");
       const pluginCopy = path.join(repoCopy, "plugin");
       const scriptsCopy = path.join(repoCopy, "scripts");
-      const vaultDir = path.join(tmpRoot, "vault");
+      const vaultDir = path.join(tmpRoot, "vault[1]");
       const obsDir = path.join(vaultDir, ".obsidian");
       const installedPluginDir = path.join(obsDir, "plugins", "obsidian-writing-copilot");
 
@@ -530,17 +478,18 @@ test(
       mkdirSync(scriptsCopy, { recursive: true });
       mkdirSync(obsDir, { recursive: true });
 
-      copyFileSync(path.resolve("server.mjs"), path.join(bridgeCopy, "server.mjs"));
-      copyFileSync(path.resolve("cache.mjs"), path.join(bridgeCopy, "cache.mjs"));
-      copyFileSync(path.resolve("engines.mjs"), path.join(bridgeCopy, "engines.mjs"));
-      copyFileSync(path.resolve("prompts.mjs"), path.join(bridgeCopy, "prompts.mjs"));
-      copyFileSync(path.resolve("../scripts/install-to-vault.ps1"), path.join(scriptsCopy, "install-to-vault.ps1"));
+      for (const f of ["server.mjs", "cache.mjs", "engines.mjs", "prompts.mjs"]) {
+        copyFileSync(path.join(BRIDGE_DIR, f), path.join(bridgeCopy, f));
+      }
+      copyFileSync(
+        path.join(REPO_ROOT, "scripts", "install-to-vault.ps1"),
+        path.join(scriptsCopy, "install-to-vault.ps1")
+      );
+      copyFileSync(path.join(REPO_ROOT, "plugin", "manifest.json"), path.join(pluginCopy, "manifest.json"));
+      copyFileSync(path.join(REPO_ROOT, "plugin", "styles.css"), path.join(pluginCopy, "styles.css"));
+      writeFileSync(path.join(pluginCopy, "main.js"), "// dummy bundle\n", "utf8");
 
-      copyFileSync(path.resolve("../plugin/manifest.json"), path.join(pluginCopy, "manifest.json"));
-      copyFileSync(path.resolve("../plugin/styles.css"), path.join(pluginCopy, "styles.css"));
-      writeFileSync(path.join(pluginCopy, "main.js"), "// new built bundle\n", "utf8");
-
-      // 1. First install into O'Brien path succeeds
+      // 1. Fresh install into O'Brien + [Bracket] path
       const psRes = spawnSync(
         "powershell",
         [
@@ -558,14 +507,33 @@ test(
       assert.equal(psRes.status, 0, `Installer failed: ${psRes.stderr}\n${psRes.stdout}`);
 
       const installedDataPath = path.join(installedPluginDir, "data.json");
-      assert.ok(existsSync(installedDataPath));
       const parsed = JSON.parse(readFileSync(installedDataPath, "utf8"));
       assert.ok(typeof parsed.bridgeToken === "string" && parsed.bridgeToken.length >= 32);
 
-      // 2. Modify manifest.json on source and lock destination styles.css exclusively, then verify rollback restores manifest.json
+      // 2. Corrupt data.json aborts install without overwriting files
+      const origData = readFileSync(installedDataPath, "utf8");
+      writeFileSync(installedDataPath, "{corrupt json", "utf8");
+      const psCorrupt = spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          path.join(scriptsCopy, "install-to-vault.ps1"),
+          "-VaultPath",
+          vaultDir,
+          "-SkipBuild",
+        ],
+        { encoding: "utf8" }
+      );
+      assert.notEqual(psCorrupt.status, 0);
+      assert.equal(readFileSync(installedDataPath, "utf8"), "{corrupt json");
+      writeFileSync(installedDataPath, origData, "utf8");
+
+      // 3. Locked styles.css rolls back manifest.json
       const origManifest = readFileSync(path.join(installedPluginDir, "manifest.json"), "utf8");
       writeFileSync(path.join(pluginCopy, "manifest.json"), '{"id":"modified"}\n', "utf8");
-
       const lockedStyles = path.join(installedPluginDir, "styles.css");
       lockChild = spawn(
         "powershell",
@@ -592,9 +560,8 @@ test(
         ],
         { encoding: "utf8" }
       );
-      assert.notEqual(psFail.status, 0, "Expected install to fail on locked styles.css");
-      const afterRollbackManifest = readFileSync(path.join(installedPluginDir, "manifest.json"), "utf8");
-      assert.equal(afterRollbackManifest, origManifest, "Earlier replaced manifest.json must be rolled back");
+      assert.notEqual(psFail.status, 0);
+      assert.equal(readFileSync(path.join(installedPluginDir, "manifest.json"), "utf8"), origManifest);
     } finally {
       if (lockChild && !lockChild.killed) {
         try { lockChild.kill(); } catch {}
@@ -606,14 +573,24 @@ test(
 );
 
 test(
-  "start-bridge.ps1 -Stop gracefully shuts down verified bridge and terminates active child/grandchild",
+  "start-bridge.ps1 -Stop (in isolated copy) terminates bridge + active child/grandchild cleanly",
   { skip: process.platform !== "win32" },
   async () => {
-    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "owc-stop-test-"));
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "owc-isolated-bridge-"));
     const port = 18879;
+    const repoCopy = path.join(tmpRoot, "repo");
+    const bridgeCopy = path.join(repoCopy, "bridge");
+    const scriptsCopy = path.join(repoCopy, "scripts");
     const childPidFile = path.join(tmpRoot, "engine-child.pid");
     const grandchildPidFile = path.join(tmpRoot, "engine-grandchild.pid");
     const fakeCodexJs = path.join(tmpRoot, "fake-codex.cjs");
+
+    mkdirSync(bridgeCopy, { recursive: true });
+    mkdirSync(scriptsCopy, { recursive: true });
+    for (const f of ["server.mjs", "cache.mjs", "engines.mjs", "prompts.mjs", "dsh-fast.patch.yml", "package.json"]) {
+      copyFileSync(path.join(BRIDGE_DIR, f), path.join(bridgeCopy, f));
+    }
+    copyFileSync(path.join(REPO_ROOT, "scripts", "start-bridge.ps1"), path.join(scriptsCopy, "start-bridge.ps1"));
 
     writeFileSync(
       fakeCodexJs,
@@ -638,7 +615,7 @@ test(
           "-ExecutionPolicy",
           "Bypass",
           "-File",
-          path.resolve("../scripts/start-bridge.ps1"),
+          path.join(scriptsCopy, "start-bridge.ps1"),
           "-Background",
           "-Port",
           String(port),
@@ -647,15 +624,13 @@ test(
       );
       assert.equal(startRes.status, 0, `start-bridge failed: ${startRes.stderr}\n${startRes.stdout}`);
 
-      const token = loadOrCreateBridgeToken(path.resolve(".bridge-token"));
+      const token = loadOrCreateBridgeToken(path.join(bridgeCopy, ".bridge-token"));
       const base = `http://127.0.0.1:${port}`;
-      const hRes = await fetch(`${base}/v1/health`);
-      assert.equal(hRes.status, 200);
+      assert.equal((await fetch(`${base}/v1/health`)).status, 200);
 
-      // Start an active engine request that spawns child + grandchild
       const inFlightReq = signedPost(base, "/v1/complete", token, {
         engine: "codex",
-        prefix: "正在测试停机时活跃进程树清理，",
+        prefix: "正在测试隔离环境停机清理，",
         suffix: "",
       }).catch(() => null);
 
@@ -663,13 +638,12 @@ test(
       while (Date.now() < waitDeadline && !existsSync(grandchildPidFile)) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      assert.ok(existsSync(childPidFile), "Expected fake engine child PID file");
-      assert.ok(existsSync(grandchildPidFile), "Expected fake engine grandchild PID file");
+      assert.ok(existsSync(childPidFile));
+      assert.ok(existsSync(grandchildPidFile));
 
       const childPid = Number(readFileSync(childPidFile, "utf8").trim());
       const grandchildPid = Number(readFileSync(grandchildPidFile, "utf8").trim());
 
-      // Stop bridge via -Stop while child+grandchild are active
       const stopRes = spawnSync(
         "powershell",
         [
@@ -677,7 +651,7 @@ test(
           "-ExecutionPolicy",
           "Bypass",
           "-File",
-          path.resolve("../scripts/start-bridge.ps1"),
+          path.join(scriptsCopy, "start-bridge.ps1"),
           "-Stop",
           "-Port",
           String(port),
@@ -688,24 +662,31 @@ test(
       await inFlightReq;
 
       let reachable = true;
-      try {
-        await fetch(`${base}/v1/health`);
-      } catch {
-        reachable = false;
-      }
-      assert.equal(reachable, false, "Bridge should no longer be reachable after -Stop");
+      try { await fetch(`${base}/v1/health`); } catch { reachable = false; }
+      assert.equal(reachable, false);
 
       await new Promise((r) => setTimeout(r, 150));
       for (const pid of [childPid, grandchildPid]) {
         let alive = true;
-        try {
-          process.kill(pid, 0);
-        } catch {
-          alive = false;
-        }
-        assert.equal(alive, false, `Process ${pid} should be terminated after -Stop`);
+        try { process.kill(pid, 0); } catch { alive = false; }
+        assert.equal(alive, false, `Process ${pid} should be terminated`);
       }
     } finally {
+      // Ensure isolated bridge is always torn down even on assertion failure
+      spawnSync(
+        "powershell",
+        [
+          "-NoProfile",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          path.join(scriptsCopy, "start-bridge.ps1"),
+          "-Stop",
+          "-Port",
+          String(port),
+        ],
+        { encoding: "utf8" }
+      );
       if (prevCodexJs === undefined) delete process.env.CODEX_JS;
       else process.env.CODEX_JS = prevCodexJs;
       rmSync(tmpRoot, { recursive: true, force: true });

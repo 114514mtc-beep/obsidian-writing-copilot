@@ -18,20 +18,26 @@ export class WritingCopilotSettingTab extends PluginSettingTab {
       .setName("本地网关地址")
       .setDesc("仅允许本机回环地址（http://127.0.0.1:18765 或 http://localhost:18765）")
       .addText((text) => {
+        let draftUrl = this.plugin.settings.bridgeUrl;
         text
           .setPlaceholder("http://127.0.0.1:18765")
           .setValue(this.plugin.settings.bridgeUrl)
           .onChange(async (value) => {
-            const candidate = value.trim() || "http://127.0.0.1:18765";
-            const check = validateLoopbackUrl(candidate);
-            if (!check.valid || !check.normalized) {
-              new Notice(check.error || "仅支持本机回环 http:// 地址");
-              return;
+            draftUrl = value.trim() || "http://127.0.0.1:18765";
+            const check = validateLoopbackUrl(draftUrl);
+            if (check.valid && check.normalized) {
+              this.plugin.settings.bridgeUrl = check.normalized;
+              this.plugin.bridge.setBaseUrl(check.normalized);
+              await this.plugin.saveSettings();
             }
-            this.plugin.settings.bridgeUrl = check.normalized;
-            this.plugin.bridge.setBaseUrl(check.normalized);
-            await this.plugin.saveSettings();
           });
+        text.inputEl.addEventListener("blur", () => {
+          const check = validateLoopbackUrl(draftUrl);
+          if (!check.valid || !check.normalized) {
+            new Notice(check.error || "仅支持本机回环 http:// 地址");
+            text.setValue(this.plugin.settings.bridgeUrl);
+          }
+        });
       })
       .addButton((btn) =>
         btn.setButtonText("测试连接").onClick(async () => {
@@ -40,7 +46,18 @@ export class WritingCopilotSettingTab extends PluginSettingTab {
             const summary = Object.entries(h.engines)
               .map(([k, v]) => `${k}:${v.available ? "OK" : "缺失"}`)
               .join(" | ");
-            new Notice(`连接成功 (${summary})`);
+            if (!this.plugin.settings.bridgeToken) {
+              new Notice(`网关在线 (${summary})，但尚未填写本地令牌 (bridgeToken)`);
+              return;
+            }
+            try {
+              await this.plugin.bridge.verifyAuth();
+              new Notice(`连接与 HMAC 令牌校验成功 (${summary})`);
+            } catch (authErr) {
+              new Notice(
+                `网关在线但令牌校验失败：${(authErr as Error)?.message || authErr}`
+              );
+            }
           } catch {
             new Notice("连接失败，请先启动 bridge/server.mjs");
           }

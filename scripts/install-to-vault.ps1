@@ -7,7 +7,7 @@
 $ErrorActionPreference = "Stop"
 
 $obsidianDir = Join-Path $VaultPath ".obsidian"
-if (-not (Test-Path $obsidianDir)) {
+if (-not (Test-Path -LiteralPath $obsidianDir)) {
     throw "未在 '$VaultPath' 找到 .obsidian 目录，请确认输入的是有效的 Obsidian Vault 根目录。"
 }
 
@@ -17,15 +17,18 @@ $bridgeDir = Join-Path $repoRoot "bridge"
 
 if (-not $SkipBuild) {
     Write-Host "[writing-copilot] 正在构建 Obsidian 插件..." -ForegroundColor Cyan
-    Push-Location $pluginSrcDir
+    Push-Location -LiteralPath $pluginSrcDir
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     try {
-        if (-not (Test-Path (Join-Path $pluginSrcDir "node_modules"))) {
-            & npm install
+        if (-not (Test-Path -LiteralPath (Join-Path $pluginSrcDir "node_modules"))) {
+            & npm install 2>&1 | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "npm install 失败" }
         }
-        & npm run build
+        & npm run build 2>&1 | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "npm run build 失败" }
     } finally {
+        $ErrorActionPreference = $prevEap
         Pop-Location
     }
 }
@@ -38,34 +41,42 @@ New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 
 $targetDir = Join-Path $obsidianDir "plugins\obsidian-writing-copilot"
-$targetDirExisted = Test-Path $targetDir
+$targetDirExisted = Test-Path -LiteralPath $targetDir
 $retainBackup = $false
 
 try {
     # 1. Stage built plugin artifacts
     foreach ($f in $artifactFiles) {
         $src = Join-Path $pluginSrcDir $f
-        if (-not (Test-Path $src)) {
+        if (-not (Test-Path -LiteralPath $src)) {
             throw "缺少构建产物：$src"
         }
         $dst = Join-Path $stageDir $f
-        Copy-Item -Path $src -Destination $dst -Force
-        if ((Get-Item $dst).Length -le 0) {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        if ((Get-Item -LiteralPath $dst).Length -le 0) {
             throw "构建产物为空：$dst"
         }
     }
 
     # 2. Load or create bridge/.bridge-token safely via process.argv
     $serverMjsUri = [System.Uri]::new((Join-Path $bridgeDir "server.mjs")).AbsoluteUri
-    $bridgeToken = (& node -e "import(process.argv[1]).then(m => console.log(m.loadOrCreateBridgeToken()))" $serverMjsUri).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $bridgeToken) {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawTokenOut = & node -e "import(process.argv[1]).then(m => console.log(m.loadOrCreateBridgeToken()))" $serverMjsUri
+        $nodeExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $bridgeToken = ($rawTokenOut | Out-String).Trim()
+    if ($nodeExit -ne 0 -or -not $bridgeToken) {
         throw "生成或读取 bridge/.bridge-token 失败"
     }
 
     # 3. Parse existing data.json strictly BEFORE touching target directory
     $existingDataPath = Join-Path $targetDir "data.json"
     $settingsObj = [ordered]@{}
-    if (Test-Path $existingDataPath) {
+    if (Test-Path -LiteralPath $existingDataPath) {
         $rawData = [System.IO.File]::ReadAllText($existingDataPath, [System.Text.Encoding]::UTF8)
         if ($rawData.Trim()) {
             try {
@@ -86,7 +97,7 @@ try {
     $stagedDataPath = Join-Path $stageDir "data.json"
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($stagedDataPath, ($settingsObj | ConvertTo-Json -Depth 10), $utf8NoBom)
-    if ((Get-Item $stagedDataPath).Length -le 0) {
+    if ((Get-Item -LiteralPath $stagedDataPath).Length -le 0) {
         throw "生成暂存 data.json 失败"
     }
 
@@ -94,7 +105,7 @@ try {
     $existedBefore = @{}
     foreach ($f in $allManagedFiles) {
         $destFile = Join-Path $targetDir $f
-        if (Test-Path $destFile) {
+        if (Test-Path -LiteralPath $destFile) {
             $existedBefore[$f] = $true
             [System.IO.File]::Copy($destFile, (Join-Path $backupDir $f), $true)
         } else {
@@ -120,19 +131,19 @@ try {
             $destFile = Join-Path $targetDir $f
             $bakFile = Join-Path $backupDir $f
             try {
-                if ($existedBefore[$f] -and (Test-Path $bakFile)) {
+                if ($existedBefore[$f] -and (Test-Path -LiteralPath $bakFile)) {
                     [System.IO.File]::Copy($bakFile, $destFile, $true)
-                } elseif (-not $existedBefore[$f] -and (Test-Path $destFile)) {
-                    Remove-Item -Path $destFile -Force -ErrorAction Stop
+                } elseif (-not $existedBefore[$f] -and (Test-Path -LiteralPath $destFile)) {
+                    Remove-Item -LiteralPath $destFile -Force -ErrorAction Stop
                 }
             } catch {
                 $rollbackErrors += "$f : $($_.Exception.Message)"
             }
         }
-        if (-not $targetDirExisted -and (Test-Path $targetDir)) {
-            $remaining = Get-ChildItem -Path $targetDir -Force -ErrorAction SilentlyContinue
+        if (-not $targetDirExisted -and (Test-Path -LiteralPath $targetDir)) {
+            $remaining = Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue
             if (-not $remaining) {
-                Remove-Item -Path $targetDir -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue
             }
         }
         if ($rollbackErrors.Count -gt 0) {
@@ -142,9 +153,9 @@ try {
         throw
     }
 } finally {
-    Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $retainBackup) {
-        Remove-Item -Path $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 

@@ -1,6 +1,7 @@
 param(
     [switch]$Background,
     [switch]$Stop,
+    [ValidateRange(1, 65535)]
     [int]$Port = 18765
 )
 
@@ -75,8 +76,16 @@ function Test-OwnedBridgeProcess {
         $arg = $argv[$i]
         if ($arg.StartsWith("-")) { continue }
         try {
-            $resolvedArg = [System.IO.Path]::GetFullPath($arg)
-            return $resolvedArg.Equals($serverJs, [System.StringComparison]::OrdinalIgnoreCase)
+            $candidates = @([System.IO.Path]::GetFullPath($arg))
+            if (-not [System.IO.Path]::IsPathRooted($arg)) {
+                $candidates += [System.IO.Path]::GetFullPath((Join-Path $bridgeDir $arg))
+            }
+            foreach ($cand in $candidates) {
+                if ($cand.Equals($serverJs, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    return $true
+                }
+            }
+            return $false
         } catch {
             return $false
         }
@@ -98,7 +107,7 @@ function Get-ListeningPidsOnPort {
 
 function Invoke-AuthenticatedGracefulShutdown {
     param([int]$TargetPort)
-    if (-not (Test-Path $tokenPath)) { return $false }
+    if (-not (Test-Path -LiteralPath $tokenPath)) { return $false }
     $serverMjsUri = [System.Uri]::new($serverJs).AbsoluteUri
     $jsCode = @'
 const [serverUri, tokenPath, port] = process.argv.slice(1);
@@ -182,9 +191,9 @@ if ($Stop) {
         $stopped = $true
     }
 
-    if (-not $stopped -and (Test-Path $pidMetaPath)) {
+    if (-not $stopped -and (Test-Path -LiteralPath $pidMetaPath)) {
         try {
-            $meta = Get-Content $pidMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $meta = Get-Content -LiteralPath $pidMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($meta.service -eq $expectedService -and [int]$meta.port -eq $Port -and $meta.pid) {
                 $mpid = [int]$meta.pid
                 if (Test-OwnedBridgeProcess -ProcessId $mpid -ExpectedStartTime $meta.startedAt) {
@@ -196,11 +205,11 @@ if ($Stop) {
         } catch {}
     }
 
-    if ($stopped -and (Test-Path $pidMetaPath)) {
+    if ($stopped -and (Test-Path -LiteralPath $pidMetaPath)) {
         try {
-            $meta = Get-Content $pidMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $meta = Get-Content -LiteralPath $pidMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ([int]$meta.port -eq $Port) {
-                Remove-Item -Path $pidMetaPath -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $pidMetaPath -Force -ErrorAction SilentlyContinue
             }
         } catch {}
     }
@@ -246,7 +255,16 @@ if ($Background) {
             exit 1
         }
         $listeningPids = Get-ListeningPidsOnPort -TargetPort $Port
-        if ($listeningPids -contains $proc.Id) {
+        $ownedListener = ($listeningPids -contains $proc.Id)
+        if (-not $ownedListener) {
+            foreach ($lpid in $listeningPids) {
+                if (Test-OwnedBridgeProcess -ProcessId $lpid) {
+                    $ownedListener = $true
+                    break
+                }
+            }
+        }
+        if ($ownedListener) {
             try {
                 $resp = Invoke-RestMethod -Uri $healthUrl -Method Get -TimeoutSec 2 -ErrorAction Stop
                 if ($resp.ok -and $resp.service -eq $expectedService) {

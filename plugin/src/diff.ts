@@ -6,8 +6,8 @@ export interface DiffSegment {
 }
 
 function tokenizeForDiff(text: string): string[] {
-  // Split into: CJK single chars, ASCII word runs, whitespace runs, or single punctuation
-  const tokens = text.match(/[\u4e00-\u9fff]|[A-Za-z0-9_]+|\s+|[^\u4e00-\u9fffA-Za-z0-9_\s]/g);
+  // Split into: CJK single chars, ASCII word runs, whitespace runs, or single Unicode code point
+  const tokens = text.match(/[\u4e00-\u9fff]|[A-Za-z0-9_]+|\s+|[^\u4e00-\u9fffA-Za-z0-9_\s]/gu);
   return tokens ?? [];
 }
 

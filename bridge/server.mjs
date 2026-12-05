@@ -42,7 +42,7 @@ const ALLOWED_ORIGIN_RE = /^(app:\/\/obsidian\.md|capacitor:\/\/localhost)$/i;
 const MAX_REWRITE_SELECTION_CHARS = 12000;
 const MAX_REVIEW_TEXT_CHARS = 16000;
 const CHALLENGE_TTL_MS = 30_000;
-const MAX_CHALLENGES = 256;
+const MAX_CHALLENGES = 2048;
 
 export function resolvePort() {
   const raw = Number(process.env.PORT ?? 18765);
@@ -205,6 +205,18 @@ function validateEngines(engines) {
       return `Duplicate engine specified: ${eng}`;
     }
     seen.add(eng);
+  }
+  return null;
+}
+
+function validateModels(models) {
+  if (!models || typeof models !== "object") return null;
+  for (const [key, val] of Object.entries(models)) {
+    if (val === undefined || val === null || val === "") continue;
+    const s = String(val).trim();
+    if (s.length > 128 || s.startsWith("-") || /[\s\r\n\0]/.test(s)) {
+      return `Invalid model identifier for ${key}`;
+    }
   }
   return null;
 }
@@ -421,6 +433,11 @@ export function createBridgeServer({
 
     const maxChars = Math.min(800, Math.max(40, Number(body.maxChars) || 220));
     const models = body.models && typeof body.models === "object" ? body.models : {};
+    const modelErr = validateModels(models);
+    if (modelErr) {
+      sendJson(res, 400, { ok: false, error: modelErr });
+      return;
+    }
     const engineKey = engines.join("+");
     const modelKey = engines
       .map((e) => resolveCompleteEngineOpts(e, models).model || "")
@@ -610,6 +627,9 @@ export function createBridgeServer({
         releaseWaiter(true);
       }
     });
+    if (res.closed && !res.writableEnded) {
+      releaseWaiter(true);
+    }
 
     const result = await inFlightEntry.promise;
     releaseWaiter(false);
@@ -661,12 +681,20 @@ export function createBridgeServer({
     }
 
     const models = body.models && typeof body.models === "object" ? body.models : {};
+    const modelErr = validateModels(models);
+    if (modelErr) {
+      sendJson(res, 400, { ok: false, error: modelErr });
+      return;
+    }
     const opts = resolveQualityEngineOpts(engine, models);
     const abortController = new AbortController();
     const untrack = trackAbortController(abortController);
     res.on("close", () => {
       if (!res.writableEnded) abortController.abort();
     });
+    if (res.closed && !res.writableEnded) {
+      abortController.abort();
+    }
 
     const prompt = buildRewritePrompt({
       instruction: String(body.instruction || "润色得更自然流畅").slice(0, 500),
@@ -751,11 +779,19 @@ export function createBridgeServer({
     }
 
     const models = body.models && typeof body.models === "object" ? body.models : {};
+    const modelErr = validateModels(models);
+    if (modelErr) {
+      sendJson(res, 400, { ok: false, error: modelErr });
+      return;
+    }
     const abortController = new AbortController();
     const untrack = trackAbortController(abortController);
     res.on("close", () => {
       if (!res.writableEnded) abortController.abort();
     });
+    if (res.closed && !res.writableEnded) {
+      abortController.abort();
+    }
 
     try {
       const results = await Promise.all(
@@ -831,7 +867,13 @@ export function createBridgeServer({
       return;
     }
 
-    const reqUrl = new URL(req.url || "/", `http://${HOST}:${port}`);
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || "/", `http://${HOST}:${port}`);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid request URL" });
+      return;
+    }
     const urlPath = reqUrl.pathname;
 
     try {
@@ -947,7 +989,10 @@ export function createBridgeServer({
       await Promise.allSettled(Array.from(activeJobPromises));
     }
     if (closeHttp && server.listening) {
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise((resolve) => {
+        server.close(resolve);
+        server.closeIdleConnections?.();
+      });
     }
   };
 

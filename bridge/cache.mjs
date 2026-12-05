@@ -2,22 +2,11 @@ import { createHash } from "node:crypto";
 
 const DEFAULT_MAX_ENTRIES = 64;
 const DEFAULT_TTL_MS = 5 * 60 * 1000;
-const PREFIX_TAIL_LEN = 400;
-const SUFFIX_HEAD_LEN = 120;
 const MAX_PREFIX_EXTENSION_LEN = 60;
+const PREFIX_WINDOW_LEN = 4000;
 
 function sha256(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
-}
-
-function tailOf(text, len) {
-  if (!text) return "";
-  return text.length <= len ? text : text.slice(text.length - len);
-}
-
-function headOf(text, len) {
-  if (!text) return "";
-  return text.length <= len ? text : text.slice(0, len);
 }
 
 export class CompletionCache {
@@ -35,7 +24,6 @@ export class CompletionCache {
     this.misses = 0;
   }
 
-  // Exact keys & in-flight joins hash the FULL effective prefix and suffix
   buildKey(engineKey, modelKey, contextHash, prefix, suffix) {
     return `${engineKey}|${modelKey || "default"}|${contextHash || "none"}|${sha256(prefix || "")}|${sha256(suffix || "")}`;
   }
@@ -69,8 +57,6 @@ export class CompletionCache {
       contextHash: ctx,
       fullPrefix: prefix || "",
       fullSuffixHash: sha256(suffix || ""),
-      prefixTail: tailOf(prefix, PREFIX_TAIL_LEN),
-      suffixHead: headOf(suffix, SUFFIX_HEAD_LEN),
       candidates,
       createdAt: now,
     };
@@ -83,7 +69,8 @@ export class CompletionCache {
     this._pruneExpired(now);
 
     const ctx = contextHash || "none";
-    const exactKey = this.buildKey(engineKey, modelKey, ctx, prefix, suffix);
+    const curPrefix = prefix || "";
+    const exactKey = this.buildKey(engineKey, modelKey, ctx, curPrefix, suffix);
     const exact = this.entries.get(exactKey);
     if (exact) {
       this._touch(exactKey, exact);
@@ -104,9 +91,24 @@ export class CompletionCache {
       if (entry.modelKey !== normalizedModel) continue;
       if (entry.contextHash !== ctx) continue;
       if (entry.fullSuffixHash !== suffixHash) continue;
-      if (!entry.fullPrefix || !(prefix || "").startsWith(entry.fullPrefix)) continue;
+      if (!entry.fullPrefix) continue;
 
-      const typed = prefix.slice(entry.fullPrefix.length);
+      let typed = "";
+      if (curPrefix.startsWith(entry.fullPrefix)) {
+        typed = curPrefix.slice(entry.fullPrefix.length);
+      } else if (
+        entry.fullPrefix.length === PREFIX_WINDOW_LEN &&
+        curPrefix.length === PREFIX_WINDOW_LEN
+      ) {
+        // Handle sliding 4000-char prefix window when document exceeds 4000 chars before cursor
+        for (let k = 1; k <= MAX_PREFIX_EXTENSION_LEN; k++) {
+          if (curPrefix.slice(0, PREFIX_WINDOW_LEN - k) === entry.fullPrefix.slice(k)) {
+            typed = curPrefix.slice(PREFIX_WINDOW_LEN - k);
+            break;
+          }
+        }
+      }
+
       if (!typed || typed.length > MAX_PREFIX_EXTENSION_LEN) continue;
 
       const matched = [];

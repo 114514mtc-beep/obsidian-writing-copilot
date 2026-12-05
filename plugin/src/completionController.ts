@@ -20,7 +20,7 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
   const prefetchControllers = new WeakMap<EditorView, AbortController>();
   const timers = new WeakMap<EditorView, number>();
   const composingViews = new WeakSet<EditorView>();
-  const compositionChangedDoc = new WeakSet<EditorView>();
+  const compositionStartVersion = new WeakMap<EditorView, number>();
   const docVersions = new WeakMap<EditorView, number>();
 
   const getDocVersion = (view: EditorView): number =>
@@ -30,6 +30,13 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
     const next = getDocVersion(view) + 1;
     docVersions.set(view, next);
     return next;
+  };
+
+  const hasAnyForegroundController = (): boolean => {
+    for (const v of activeViews) {
+      if (controllers.has(v)) return true;
+    }
+    return false;
   };
 
   const cancelForeground = (view: EditorView) => {
@@ -42,6 +49,9 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
     if (ctrl) {
       ctrl.abort();
       controllers.delete(view);
+      if (!hasAnyForegroundController()) {
+        plugin.setStatusText();
+      }
     }
   };
 
@@ -147,15 +157,18 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
       if (!options.prefetch && controllers.get(view) !== ctrl) return;
       if (options.prefetch && prefetchControllers.get(view) !== ctrl) return;
 
-      // Re-verify document immutability, mode, and privacy right before network send
+      // Re-verify document immutability, cursor, mode, and privacy right before network send
       if (!options.manual && !plugin.settings.autoTrigger) return;
       const latestView = getMarkdownViewForCm(view);
       const latestFile = latestView?.file ?? null;
+      const preSendSel = view.state.selection.main;
       if (
         !latestFile ||
         latestFile.path !== activeFilePath ||
         view.state.doc !== docSnap ||
         getDocVersion(view) !== versionSnap ||
+        !preSendSel.empty ||
+        preSendSel.head !== cursorPos ||
         isAiDisabledFromRawText(view.state.doc.toString(), parseYaml) ||
         isAiDisabledForFile(plugin.app, latestFile)
       ) {
@@ -297,7 +310,6 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
         bumpDocVersion(update.view);
 
         if (update.view.composing || composingViews.has(update.view)) {
-          compositionChangedDoc.add(update.view);
           cancelAll(update.view);
           return;
         }
@@ -336,20 +348,25 @@ export function createCompletionExtension(plugin: WritingCopilotPlugin) {
   const imeHandlers = EditorView.domEventHandlers({
     compositionstart(_event, view) {
       composingViews.add(view);
-      compositionChangedDoc.delete(view);
+      compositionStartVersion.set(view, getDocVersion(view));
       cancelAll(view);
+      view.dispatch({ effects: clearGhostEffect.of(undefined) });
     },
     compositionend(_event, view) {
+      const startVer = compositionStartVersion.get(view) ?? getDocVersion(view);
       composingViews.delete(view);
-      const hadDocChange = compositionChangedDoc.has(view);
-      compositionChangedDoc.delete(view);
-      if (!hadDocChange || !plugin.settings.autoTrigger) return;
-      const head = view.state.selection.main.head;
-      if (head <= 0) return;
-      const lastChar = view.state.doc.sliceString(head - 1, head);
-      if (lastChar) {
-        scheduleAfterInsert(view, lastChar);
-      }
+      queueMicrotask(() => {
+        if (view.composing || composingViews.has(view)) return;
+        if (!plugin.settings.autoTrigger) return;
+        // Only schedule if the committed composition actually changed the document
+        if (getDocVersion(view) === startVer) return;
+        const head = view.state.selection.main.head;
+        if (head <= 0) return;
+        const lastChar = view.state.doc.sliceString(head - 1, head);
+        if (lastChar) {
+          scheduleAfterInsert(view, lastChar);
+        }
+      });
     },
   });
 

@@ -1,5 +1,9 @@
-import { App, Editor, MarkdownView, Modal, Notice } from "obsidian";
-import { buildContextForDoc } from "./contextCollector";
+import { App, Editor, MarkdownView, Modal, Notice, parseYaml } from "obsidian";
+import {
+  buildContextForDoc,
+  isAiDisabledForFile,
+  isAiDisabledFromRawText,
+} from "./contextCollector";
 import type WritingCopilotPlugin from "./main";
 import { EngineId, ReviewResultItem } from "./types";
 
@@ -12,6 +16,7 @@ export class ReviewModal extends Modal {
   private abortController: AbortController | null = null;
   private runSeq = 0;
   private closed = false;
+  private readonly initialFilePath: string;
 
   private statusEl!: HTMLElement;
   private resultsEl!: HTMLElement;
@@ -27,6 +32,7 @@ export class ReviewModal extends Modal {
     private scopeLabel: string
   ) {
     super(app);
+    this.initialFilePath = mdView.file?.path ?? "";
   }
 
   onOpen(): void {
@@ -87,8 +93,12 @@ export class ReviewModal extends Modal {
     this.copyBtn.disabled = true;
     this.copyBtn.addEventListener("click", async () => {
       const md = this.formatResultsAsMarkdown();
-      await navigator.clipboard.writeText(md);
-      new Notice("已复制全部审校意见到剪贴板");
+      try {
+        await navigator.clipboard.writeText(md);
+        new Notice("已复制全部审校意见到剪贴板");
+      } catch {
+        new Notice("无法写入系统剪贴板，请手动全选复制或点击“在文末插入审校批注”。");
+      }
     });
 
     this.insertBtn = footer.createEl("button", {
@@ -97,6 +107,10 @@ export class ReviewModal extends Modal {
     });
     this.insertBtn.disabled = true;
     this.insertBtn.addEventListener("click", () => {
+      if ((this.mdView.file?.path ?? "") !== this.initialFilePath) {
+        new Notice("当前活动文档已切换，已取消插入批注以防写入错误笔记。");
+        return;
+      }
       const md = this.formatResultsAsMarkdown();
       const lastLine = this.editor.lastLine();
       const endPos = { line: lastLine, ch: this.editor.getLine(lastLine).length };
@@ -109,6 +123,17 @@ export class ReviewModal extends Modal {
   private async runReview(): Promise<void> {
     if (this.targetText.length > MAX_REVIEW_CHARS) {
       const msg = `审校文本（${this.targetText.length} 字）超过 ${MAX_REVIEW_CHARS} 字上限，请缩小选区后重试。`;
+      this.statusEl.setText(msg);
+      new Notice(msg);
+      return;
+    }
+
+    const fullText = this.editor.getValue();
+    if (
+      isAiDisabledFromRawText(fullText, parseYaml) ||
+      isAiDisabledForFile(this.app, this.mdView.file)
+    ) {
+      const msg = "当前笔记已设置 ai: off，已取消审校请求。";
       this.statusEl.setText(msg);
       new Notice(msg);
       return;
@@ -135,12 +160,21 @@ export class ReviewModal extends Modal {
       const ctx = await buildContextForDoc(
         this.app,
         this.mdView.file,
-        this.editor.getValue(),
+        fullText,
         0,
         this.plugin.settings
       );
 
       if (this.closed || mySeq !== this.runSeq || ctrl.signal.aborted) return;
+
+      const latestText = this.editor.getValue();
+      if (
+        isAiDisabledFromRawText(latestText, parseYaml) ||
+        isAiDisabledForFile(this.app, this.mdView.file)
+      ) {
+        this.statusEl.setText("当前笔记已设置 ai: off，已取消发送。");
+        return;
+      }
 
       const res = await this.plugin.bridge.review(
         {

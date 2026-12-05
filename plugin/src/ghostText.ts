@@ -116,7 +116,6 @@ export const ghostStateField = StateField.define<GhostState>({
     }
 
     if (tr.docChanged) {
-      // Smoothly advance ghost text if user typed a matching prefix right at pos
       if (value.pos !== null && value.candidates.length > 0) {
         let singleInsertText = "";
         let singleInsertFrom = -1;
@@ -136,11 +135,25 @@ export const ghostStateField = StateField.define<GhostState>({
           singleInsertFrom === value.pos &&
           singleInsertText.length > 0
         ) {
+          const nextPos = value.pos + singleInsertText.length;
+          if (
+            tr.selection &&
+            (!tr.selection.main.empty || tr.selection.main.head !== nextPos)
+          ) {
+            return EMPTY_GHOST;
+          }
+
+          const prevActive = value.candidates[value.activeIndex];
           const remainingCandidates: Candidate[] = [];
+          let nextActiveIndex = 0;
+
           for (const c of value.candidates) {
             if (c.text.startsWith(singleInsertText)) {
               const rem = c.text.slice(singleInsertText.length);
               if (rem.length > 0) {
+                if (c === prevActive) {
+                  nextActiveIndex = remainingCandidates.length;
+                }
                 remainingCandidates.push({ ...c, text: rem });
               }
             }
@@ -148,12 +161,9 @@ export const ghostStateField = StateField.define<GhostState>({
           if (remainingCandidates.length > 0) {
             return {
               ...value,
-              pos: value.pos + singleInsertText.length,
+              pos: nextPos,
               candidates: remainingCandidates,
-              activeIndex: Math.min(
-                value.activeIndex,
-                remainingCandidates.length - 1
-              ),
+              activeIndex: nextActiveIndex,
             };
           }
         }
@@ -161,7 +171,7 @@ export const ghostStateField = StateField.define<GhostState>({
       return EMPTY_GHOST;
     }
 
-    if (tr.selection && value.pos !== null) {
+    if (tr.selection && (value.pos !== null || value.loading)) {
       const head = tr.selection.main.head;
       if (head !== value.pos || !tr.selection.main.empty) {
         return EMPTY_GHOST;
@@ -214,6 +224,7 @@ export function createGhostKeymap(onManualTrigger: (view: EditorView) => void) {
     {
       key: "Tab",
       run(view: EditorView): boolean {
+        if (view.composing) return false;
         const active = getActiveGhostCandidate(view);
         if (!active) return false;
         const { pos, candidate } = active;
@@ -228,6 +239,7 @@ export function createGhostKeymap(onManualTrigger: (view: EditorView) => void) {
     {
       key: "Mod-ArrowRight",
       run(view: EditorView): boolean {
+        if (view.composing) return false;
         const active = getActiveGhostCandidate(view);
         if (!active) return false;
         const { pos, candidate } = active;

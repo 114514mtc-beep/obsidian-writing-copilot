@@ -13,7 +13,7 @@ export const SANDBOX_CWD = path.join(__dirname, ".sandbox-cwd");
 const LOCAL_CONFIG_PATH = path.join(__dirname, "config.local.json");
 
 const MAX_OUTPUT_BYTES = 512 * 1024;
-const MAX_AGY_PROMPT_CHARS = 20000;
+const MAX_AGY_PROMPT_CHARS = 24000;
 const KILL_GRACE_MS = 3000;
 
 function loadLocalConfig() {
@@ -126,6 +126,9 @@ function resolveEnginePaths() {
   let codexJs = resolveExecutableSetting(
     process.env.CODEX_JS || localCfg.codexJs || ""
   );
+  if (codexJs && isBatchWrapper(codexJs)) {
+    codexJs = resolveCodexFromBin(codexJs);
+  }
   if (!codexJs) {
     const npmCodexWin = path.join(
       os.homedir(),
@@ -345,10 +348,17 @@ export function spawnAsync({
         });
       }, killGraceMs);
 
-      void Promise.resolve(terminateTreeFn(child)).then(() => {
+      try {
+        Promise.resolve(terminateTreeFn(child))
+          .catch(() => {})
+          .finally(() => {
+            treeKilled = true;
+            maybeFinishCleanup(-1);
+          });
+      } catch {
         treeKilled = true;
         maybeFinishCleanup(-1);
-      });
+      }
     };
 
     const onAbort = () => {
